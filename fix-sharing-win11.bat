@@ -1,7 +1,7 @@
 @echo off
 setlocal EnableExtensions
 chcp 65001 >nul
-title Fix File Sharing Windows 11 - Office Toolkit
+title Fix File Sharing Windows 11 - Universal Office Toolkit
 
 :: ============================================================================
 :: CEK HAK AKSES ADMINISTRATOR
@@ -32,7 +32,7 @@ echo       - Ubah profil Wi-Fi/LAN ke Private
 echo       - Aktifkan Network Discovery ^& File Sharing di Firewall (Aman)
 echo       - Aktifkan service pencarian jaringan (fdPHost, FDResPub)
 echo       - Buka blokir Guest Logon ^& SMB Signing (khusus Win 11 24H2)
-echo       - Deteksi otomatis IP, Nama PC, ^& folder sharing server di jaringan lokal
+echo       - Deteksi pemblokir lokal (AV/VPN/Firewall) + scan IP server (445/21)
 echo.
 echo   [2] Sambungkan Folder Sharing Permanen ke This PC (Drive Z:)
 echo       - Pakai IP terdeteksi otomatis atau scan ulang jika belum tahu IP
@@ -41,20 +41,24 @@ echo.
 echo   [3] Pengaturan di PC Server (Anti Auto-Disconnect ^& Cek Sesi)
 echo       - Jalankan ini di PC yang MEMBAGIKAN folder
 echo.
-echo   [4] Cek Status ^& Diagnostik Koneksi Jaringan / SMB
+echo   [4] Cek Status ^& Diagnostik Lengkap (IP, SMB, Firewall, AV/VPN)
 echo.
 echo   [5] Kembalikan Pengaturan SMB Default Win 11 (Rollback)
+echo.
+echo   [6] Solusi Error WSAEACCES / Awalnya Bisa Lalu Terblokir Lagi
+echo       - Cek Antivirus/Firewall Outbound/VPN + reset sesi ^& tes langsung IP
 echo.
 echo   [0] Keluar
 echo ========================================================================
 set "PILIH="
-set /p "PILIH=Pilih menu [0-5]: "
+set /p "PILIH=Pilih menu [0-6]: "
 
 if "%PILIH%"=="1" goto FIX_WIN11_CLIENT
 if "%PILIH%"=="2" goto MAP_DRIVE
 if "%PILIH%"=="3" goto FIX_SERVER
 if "%PILIH%"=="4" goto DIAGNOSTIK
 if "%PILIH%"=="5" goto ROLLBACK
+if "%PILIH%"=="6" goto FIX_WSAEACCES
 if "%PILIH%"=="0" goto KELUAR
 echo.
 echo [!] Pilihan tidak valid.
@@ -62,7 +66,7 @@ timeout /t 2 >nul
 goto MENU
 
 :: ============================================================================
-:: [1] PERBAIKAN LENGKAP WINDOWS 11 CLIENT + DETEKSI SERVER OTOMATIS
+:: [1] PERBAIKAN LENGKAP WINDOWS 11 CLIENT + CEK BLOCKER + SCAN SERVER
 :: ============================================================================
 :FIX_WIN11_CLIENT
 cls
@@ -82,27 +86,27 @@ for %%S in (fdPHost FDResPub SSDPSRV upnphost LanmanWorkstation) do (
 )
 echo       Selesai (fdPHost, FDResPub, SSDPSRV, upnphost, LanmanWorkstation).
 
-echo [3/6] Mengizinkan File ^& Printer Sharing + Network Discovery di Firewall (Private)...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-NetFirewallRule -Group '@FirewallAPI.dll,-28502' | Where-Object {$_.Profile -match 'Private'} | Enable-NetFirewallRule; Get-NetFirewallRule -Group '@FirewallAPI.dll,-32752' | Where-Object {$_.Profile -match 'Private'} | Enable-NetFirewallRule" 2>nul
+echo [3/6] Mengizinkan File ^& Printer Sharing + Network Discovery di Firewall...
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-NetFirewallRule -Group '@FirewallAPI.dll,-28502' | Where-Object {$_.Profile -match 'Private' -or $_.Profile -match 'Domain'} | Enable-NetFirewallRule; Get-NetFirewallRule -Group '@FirewallAPI.dll,-32752' | Where-Object {$_.Profile -match 'Private' -or $_.Profile -match 'Domain'} | Enable-NetFirewallRule" 2>nul
 echo       Selesai (Firewall ^& Antivirus tetap aktif melindungi PC).
 
 echo [4/6] Membuka blokir bawaan Windows 11 24H2 (Insecure Guest ^& SMB Signing)...
 powershell -NoProfile -ExecutionPolicy Bypass -Command "Set-SmbClientConfiguration -EnableInsecureGuestLogons $true -Force; Set-SmbClientConfiguration -RequireSecuritySignature $false -Force" 2>nul
 reg add "HKLM\SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters" /v AllowInsecureGuestAuth /t REG_DWORD /d 1 /f >nul 2>&1
-echo       Selesai (SMB Client ^& Registry AllowInsecureGuestAuth = 1).
-
-echo [5/6] Membersihkan cache DNS ^& sesi sharing lama yang macet...
 ipconfig /flushdns >nul 2>&1
-echo       Selesai.
+echo       Selesai (SMB Client, AllowInsecureGuestAuth = 1, ^& Flush DNS).
 
-echo [6/6] Mendeteksi otomatis IP PC Server file sharing di jaringan lokal...
+echo [5/6] Memeriksa potensi pemblokir lokal (AV pihak 3, Firewall Block, VPN)...
+call :CEK_PEMBLOKIR_LOKAL
+
+echo [6/6] Mendeteksi otomatis IP PC Server sharing di jaringan lokal...
 call :SCAN_SMB_SERVERS
 
 echo.
 echo ========================================================================
 echo  [OK] KONFIGURASI WINDOWS 11 SELESAI!
 if not "%DETECTED_IP%"=="" (
-    echo  Server terdeteksi otomatis: %DETECTED_IP%
+    echo  Server SMB terdeteksi otomatis: %DETECTED_IP%
 )
 echo  Catatan: Disarankan RESTART PC 1x agar aturan Windows 11 24H2 aktif
 echo  penuh jika sebelumnya muncul error "block unauthenticated guest access".
@@ -115,14 +119,21 @@ pause
 goto MENU
 
 :: ============================================================================
-:: SUBROUTINE: DETEKSI OTOMATIS SERVER FILE SHARING (SMB PORT 445)
+:: SUBROUTINE: DETEKSI PEMBLOKIR LOKAL (AV PIHAK KETIGA, RULE BLOCK, VPN)
+:: ============================================================================
+:CEK_PEMBLOKIR_LOKAL
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$warn = 0; $avs = @(Get-CimInstance -Namespace 'root/SecurityCenter2' -ClassName AntiVirusProduct -ErrorAction SilentlyContinue | Where-Object { $_.displayName -and $_.displayName -notmatch 'Windows Defender' }); $fws = @(Get-CimInstance -Namespace 'root/SecurityCenter2' -ClassName FirewallProduct -ErrorAction SilentlyContinue | Where-Object { $_.displayName -and $_.displayName -notmatch 'Windows' }); if ($avs.Count -gt 0 -or $fws.Count -gt 0) { $warn++; $names = @($avs + $fws | Select-Object -ExpandProperty displayName -Unique) -join ', '; Write-Output ('      [!] Terdeteksi Security/AV Pihak ke-3: ' + $names); Write-Output '          Solusi: Ubah jaringan kantor ke Trusted/Private di pengaturan AV/Firewall tersebut.' }; $blockOut = @(Get-NetFirewallProfile -ErrorAction SilentlyContinue | Where-Object { $_.Enabled -eq 'True' -and $_.DefaultOutboundAction -eq 'Block' }); if ($blockOut.Count -gt 0) { $warn++; $pNames = ($blockOut | Select-Object -ExpandProperty Name) -join ', '; Write-Output ('      [!] Firewall DefaultOutboundAction=Block aktif pada profil: ' + $pNames); Write-Output '          Solusi: Gunakan Opsi [6] untuk mengizinkan trafik keluar pada profil Private.' }; $portRules = @(Get-NetFirewallPortFilter -ErrorAction SilentlyContinue | Where-Object { $_.RemotePort -in @('445','21') -or $_.LocalPort -in @('445','21') } | Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { $_.Enabled -eq 'True' -and $_.Action -eq 'Block' }); if ($portRules.Count -gt 0) { $warn++; $rNames = ($portRules | Select-Object -ExpandProperty DisplayName -Unique) -join ', '; Write-Output ('      [!] Ada rule Firewall Block di port 445/21: ' + $rNames); Write-Output '          Solusi: Gunakan Opsi [6] untuk menonaktifkan rule pemblokir port 445/21.' }; $vpns = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -and ($_.InterfaceDescription -match 'TAP|TUN|WireGuard|WARP|Forti|Cisco|AnyConnect|OpenVPN|VPN|ZeroTier|Tailscale' -or $_.Name -match 'VPN|WARP|WireGuard|Tailscale|ZeroTier') }); if ($vpns.Count -gt 0) { $warn++; $vNames = ($vpns | Select-Object -ExpandProperty Name) -join ', '; Write-Output ('      [!] VPN Aktif Terdeteksi: ' + $vNames); Write-Output '          Solusi: Matikan VPN sementara atau aktifkan Local LAN Access di VPN.' }; if ($warn -eq 0) { Write-Output '      [OK] Tidak ada pemblokir lokal (hanya Windows Defender ^& Outbound Allow).' }"
+exit /b 0
+
+:: ============================================================================
+:: SUBROUTINE: DETEKSI OTOMATIS SERVER FILE SHARING (SMB 445 + FALLBACK FTP 21)
 :: ============================================================================
 :SCAN_SMB_SERVERS
 set "DETECTED_IP="
 set "SCAN_OUT=%TEMP%\last_detected_smb_ip.txt"
 del /q "%SCAN_OUT%" >nul 2>&1
 
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$out = $env:SCAN_OUT; $rt = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric, InterfaceMetric | Select-Object -First 1; $localIp = $null; if ($rt) { $localIp = (Get-NetIPAddress -InterfaceIndex $rt.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -notlike '169.254.*' } | Select-Object -First 1).IPAddress }; if (-not $localIp) { $localIp = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -ne '127.0.0.1' -and $_.IPAddress -notlike '169.254.*' } | Select-Object -First 1).IPAddress }; if (-not $localIp) { Write-Output '      [!] IP lokal tidak ditemukan. Pastikan Wi-Fi / kabel LAN tersambung.'; exit 0 }; $ownIps = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | ForEach-Object { $_.IPAddress }); $parts = $localIp.Split('.'); $prefix = $parts[0] + '.' + $parts[1] + '.' + $parts[2]; Write-Output ('      Memindai jaringan ' + $prefix + '.1 s/d .254 (port 445)...'); $tasks = foreach ($n in 1..254) { $ip = $prefix + '.' + $n; if ($ownIps -contains $ip) { continue }; $c = New-Object System.Net.Sockets.TcpClient; $ar = $c.BeginConnect($ip, 445, $null, $null); [PSCustomObject]@{ IP = $ip; Client = $c; Ar = $ar } }; Start-Sleep -Milliseconds 500; $found = @(); foreach ($t in $tasks) { try { if ($t.Ar.IsCompleted -and $t.Client.Connected) { $t.Client.EndConnect($t.Ar); $found += $t.IP } } catch {} finally { $t.Client.Close() } }; if ($found.Count -eq 0) { Write-Output '      [!] Belum ada server sharing (port 445) terdeteksi di subnet ini.'; Write-Output '          Cek apakah server menyala atau Wi-Fi berada di Guest/VLAN terpisah.' } else { $found[0] | Set-Content -Path $out -Encoding Ascii; $idx = 1; foreach ($f in $found) { $hostName = $f; try { $hostName = ([System.Net.Dns]::GetHostEntry($f).HostName).Split('.')[0] } catch {}; $shares = @(); try { $nv = & net view ('\\' + $f) 2>$null; foreach ($line in $nv) { if ($line -match '^(.+?)\s{2,}Disk\b') { $shares += $Matches[1].Trim() } } } catch {}; $shareTxt = if ($shares.Count -gt 0) { $shares -join ', ' } else { '(butuh login untuk lihat folder)' }; Write-Output ('      [' + $idx + '] ' + $f + ' | Nama PC: ' + $hostName + ' | Folder: ' + $shareTxt); $idx++ } }"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$out = $env:SCAN_OUT; $rt = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric, InterfaceMetric | Select-Object -First 1; $ipObj = $null; if ($rt) { $ipObj = Get-NetIPAddress -InterfaceIndex $rt.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -notlike '169.254.*' } | Select-Object -First 1 }; if (-not $ipObj) { $ipObj = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -ne '127.0.0.1' -and $_.IPAddress -notlike '169.254.*' } | Select-Object -First 1 }; if (-not $ipObj) { Write-Output '      [!] IP lokal tidak ditemukan. Pastikan Wi-Fi / kabel LAN tersambung.'; exit 0 }; $localIp = $ipObj.IPAddress; $plen = [int]$ipObj.PrefixLength; $ownIps = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | ForEach-Object { $_.IPAddress }); $parts = $localIp.Split('.'); $prefix = $parts[0] + '.' + $parts[1] + '.' + $parts[2]; $first = 1; $last = 254; if ($plen -gt 24 -and $plen -le 30) { $bs = [int][Math]::Pow(2, 32 - $plen); $hv = [int]$parts[3]; $nb = [int]([Math]::Floor($hv / $bs) * $bs); $first = $nb + 1; $last = $nb + $bs - 2 } elseif ($plen -lt 24) { Write-Output ('      [Info] Subnet /' + $plen + ' lebar - memindai blok aktif ' + $prefix + '.' + $first + ' s/d .' + $last + '...') }; Write-Output ('      Memindai jaringan ' + $prefix + '.' + $first + ' s/d .' + $last + ' (port 445)...'); $blocked = 0; $tasks = @(); foreach ($n in $first..$last) { $ip = $prefix + '.' + $n; if ($ownIps -contains $ip) { continue }; $c = $null; try { $c = New-Object System.Net.Sockets.TcpClient; $ar = $c.BeginConnect($ip, 445, $null, $null); $tasks += [PSCustomObject]@{ IP = $ip; Client = $c; Ar = $ar } } catch { $blocked++; if ($c) { try { $c.Close() } catch {} } } }; Start-Sleep -Milliseconds 800; $found = @(); foreach ($t in $tasks) { try { if ($t.Ar.IsCompleted -and $t.Client.Connected) { $t.Client.EndConnect($t.Ar); $found += $t.IP } } catch {} finally { $t.Client.Close() } }; if ($blocked -gt 0) { Write-Output ('      [Info] ' + $blocked + ' alamat ditolak izin socket lokal (WSAEACCES) - jalankan Opsi [6] jika perlu.') }; if ($found.Count -gt 0) { $found[0] | Set-Content -Path $out -Encoding Ascii; $idx = 1; foreach ($f in $found) { $hostName = $f; try { $hostName = ([System.Net.Dns]::GetHostEntry($f).HostName).Split('.')[0] } catch {}; $shares = @(); try { $nv = & net view ('\\' + $f) 2>$null; foreach ($line in $nv) { if ($line -match '^(.+?)\s{2,}Disk\b') { $shares += $Matches[1].Trim() } } } catch {}; $shareTxt = if ($shares.Count -gt 0) { $shares -join ', ' } else { '(butuh login untuk lihat folder)' }; Write-Output ('      [' + $idx + '] ' + $f + ' | Nama PC: ' + $hostName + ' | Folder: ' + $shareTxt); $idx++ } } else { Write-Output '      [!] Belum ada server sharing (port 445) terdeteksi di blok IP ini.'; Write-Output '      Mengecek server FTP (port 21) pada blok yang sama...'; $ftpTasks = @(); foreach ($n in $first..$last) { $ip = $prefix + '.' + $n; if ($ownIps -contains $ip) { continue }; $c = $null; try { $c = New-Object System.Net.Sockets.TcpClient; $ar = $c.BeginConnect($ip, 21, $null, $null); $ftpTasks += [PSCustomObject]@{ IP = $ip; Client = $c; Ar = $ar } } catch { if ($c) { try { $c.Close() } catch {} } } }; Start-Sleep -Milliseconds 800; $ftpFound = @(); foreach ($t in $ftpTasks) { try { if ($t.Ar.IsCompleted -and $t.Client.Connected) { $t.Client.EndConnect($t.Ar); $ftpFound += $t.IP } } catch {} finally { $t.Client.Close() } }; if ($ftpFound.Count -gt 0) { foreach ($ff in $ftpFound) { Write-Output ('      [FTP] Ditemukan di port 21: ftp://' + $ff) } } else { Write-Output '          Tidak ada server port 445 maupun 21 di blok ini (kemungkinan beda VLAN atau AP Isolation Wi-Fi).' }; $nbrs = @(Get-NetNeighbor -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { ($_.State -eq 'Reachable' -or $_.State -eq 'Stale') -and $_.IPAddress -like ($prefix + '.*') -and ($ownIps -notcontains $_.IPAddress) } | Select-Object -ExpandProperty IPAddress -Unique); if ($nbrs.Count -gt 0) { Write-Output ('      [Info] Perangkat aktif/tetangga di ' + $prefix + '.x: ' + (($nbrs | Select-Object -First 12) -join ', ')) } }"
 
 if exist "%SCAN_OUT%" (
     set /p DETECTED_IP=<"%SCAN_OUT%"
@@ -173,7 +184,9 @@ if "%SERVER_IP%"=="" set "SERVER_IP=%DETECTED_IP%"
 goto HAVE_SERVER_IP
 
 :NO_SERVER_IP
-echo [!] IP / Nama PC Server belum diisi dan tidak ada server terdeteksi.
+echo [!] Tidak ada server SMB terdeteksi otomatis.
+echo     Jika Anda sudah tahu IP server di VLAN lain, ketik IP-nya secara manual
+echo     atau jalankan Opsi [6] untuk menguji koneksi langsung ke IP tersebut.
 pause
 goto MENU
 
@@ -245,8 +258,7 @@ if %errorlevel% EQU 0 (
     echo   1. Jika baru menjalankan Menu [1], RESTART PC dulu lalu coba lagi.
     echo   2. Pastikan Username ^& Password adalah akun Windows PC SERVER (bukan PIN).
     echo   3. Pastikan folder di PC Server sudah di-share (Sharing ^& Security).
-    echo   4. Jika server/NAS sangat lama (SMB 1.0), aktifkan SMB 1.0 Client
-    echo      lewat "optionalfeatures" lalu restart PC.
+    echo   4. Jika awalnya bisa lalu diblokir, jalankan Opsi [6].
 )
 echo.
 pause
@@ -266,7 +278,7 @@ echo [1/4] Mengubah profil jaringan ke Private...
 powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-NetConnectionProfile | Where-Object {$_.NetworkCategory -ne 'DomainAuthenticated'} | Set-NetConnectionProfile -NetworkCategory Private" 2>nul
 
 echo [2/4] Mengizinkan File ^& Printer Sharing + Network Discovery di Firewall...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-NetFirewallRule -Group '@FirewallAPI.dll,-28502' | Where-Object {$_.Profile -match 'Private'} | Enable-NetFirewallRule; Get-NetFirewallRule -Group '@FirewallAPI.dll,-32752' | Where-Object {$_.Profile -match 'Private'} | Enable-NetFirewallRule" 2>nul
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-NetFirewallRule -Group '@FirewallAPI.dll,-28502' | Where-Object {$_.Profile -match 'Private' -or $_.Profile -match 'Domain'} | Enable-NetFirewallRule; Get-NetFirewallRule -Group '@FirewallAPI.dll,-32752' | Where-Object {$_.Profile -match 'Private' -or $_.Profile -match 'Domain'} | Enable-NetFirewallRule" 2>nul
 
 echo [3/4] Mematikan auto-disconnect sesi idle (agar client tidak sering putus)...
 net config server /autodisconnect:-1 >nul 2>&1
@@ -287,7 +299,7 @@ pause
 goto MENU
 
 :: ============================================================================
-:: [4] DIAGNOSTIK CEPAT
+:: [4] DIAGNOSTIK LENGKAP
 :: ============================================================================
 :DIAGNOSTIK
 cls
@@ -301,7 +313,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-NetConnectionProfile
 echo --- 2. Konfigurasi SMB Client Windows 11 ---
 powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-SmbClientConfiguration | Select-Object EnableInsecureGuestLogons, RequireSecuritySignature, EnableSecuritySignature | Format-List"
 
-echo --- 3. Alamat IPv4 Laptop/PC ini ---
+echo --- 3. Alamat IPv4 ^& Subnet PC ini ---
 ipconfig | findstr /i "IPv4 Subnet Default"
 
 echo.
@@ -311,6 +323,16 @@ net use
 echo.
 echo --- 5. Kredensial Tersimpan (cmdkey /list) ---
 cmdkey /list | findstr /i "Target User"
+
+echo.
+echo --- 6. Profil Firewall Windows (DefaultInbound / DefaultOutbound) ---
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-NetFirewallProfile | Format-Table Name, Enabled, DefaultInboundAction, DefaultOutboundAction -AutoSize"
+
+echo --- 7. Adapter Jaringan / VPN Aktif ---
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-NetAdapter | Where-Object {$_.Status -eq 'Up'} | Format-Table Name, InterfaceDescription, LinkSpeed -AutoSize"
+
+echo --- 8. Pemblokir Lokal (AV Pihak ke-3 / Block Rule / VPN) ---
+call :CEK_PEMBLOKIR_LOKAL
 
 echo.
 pause
@@ -337,6 +359,71 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "Set-SmbClientConfigurati
 reg delete "HKLM\SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters" /v AllowInsecureGuestAuth /f >nul 2>&1
 echo.
 echo [OK] Pengaturan SMB sudah dikembalikan ke default aman Windows 11.
+pause
+goto MENU
+
+:: ============================================================================
+:: [6] PEMECAHAN MASALAH KHUSUS WSAEACCES / AWALNYA BISA LALU TERBLOKIR
+:: ============================================================================
+:FIX_WSAEACCES
+cls
+echo ========================================================================
+echo  [6] PEMECAHAN MASALAH WSAEACCES / SHARING AWALNYA BISA LALU TERBLOKIR
+echo ========================================================================
+echo.
+echo [1/4] Memeriksa pemblokir lokal pada Windows 11 ini...
+call :CEK_PEMBLOKIR_LOKAL
+
+echo.
+echo [2/4] Membersihkan sesi SMB macet ^& memastikan rule SMB-Out/In aktif...
+net use * /delete /y >nul 2>&1
+ipconfig /flushdns >nul 2>&1
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-NetFirewallRule -Group '@FirewallAPI.dll,-28502' | Where-Object {$_.Profile -match 'Private' -or $_.Profile -match 'Domain'} | Enable-NetFirewallRule" 2>nul
+echo       Selesai (sesi dibersihkan ^& SMB Firewall Private/Domain dibuka).
+
+echo.
+echo [3/4] Memeriksa aturan Firewall Outbound yang memblokir port 445/21...
+set "FW_HAS_BLOCK="
+set "FW_FLAG_FILE=%TEMP%\win11_fw_block_flags.txt"
+del /q "%FW_FLAG_FILE%" >nul 2>&1
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$f = $env:FW_FLAG_FILE; $outBlk = @(Get-NetFirewallProfile -Name Private -ErrorAction SilentlyContinue | Where-Object { $_.Enabled -eq 'True' -and $_.DefaultOutboundAction -eq 'Block' }); $ruleBlk = @(Get-NetFirewallPortFilter -ErrorAction SilentlyContinue | Where-Object { $_.RemotePort -in @('445','21') -or $_.LocalPort -in @('445','21') } | Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { $_.Enabled -eq 'True' -and $_.Action -eq 'Block' }); if ($outBlk.Count -gt 0 -or $ruleBlk.Count -gt 0) { 'BLOCKED' | Set-Content -Path $f -Encoding Ascii }"
+if exist "%FW_FLAG_FILE%" (
+    set /p FW_HAS_BLOCK=<"%FW_FLAG_FILE%"
+    del /q "%FW_FLAG_FILE%" >nul 2>&1
+)
+if not "%FW_HAS_BLOCK%"=="" goto PROMPT_UNBLOCK_FW
+echo       Tidak ditemukan rule Firewall Windows pemblokir port 445/21.
+goto STEP4_TEST_TARGET
+
+:PROMPT_UNBLOCK_FW
+echo [!] Ditemukan aturan Firewall Windows yang memblokir koneksi port 445/21
+echo     atau DefaultOutboundAction = Block pada profil Private.
+set "CONFIRM_FW="
+set /p "CONFIRM_FW=Izinkan Script membuka blokir Outbound Private/Port 445-21 ini? (Y/N): "
+if /i not "%CONFIRM_FW%"=="Y" goto STEP4_TEST_TARGET
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Set-NetFirewallProfile -Profile Private -DefaultOutboundAction Allow -ErrorAction SilentlyContinue; Get-NetFirewallPortFilter -ErrorAction SilentlyContinue | Where-Object { $_.RemotePort -in @('445','21') -or $_.LocalPort -in @('445','21') } | Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { $_.Enabled -eq 'True' -and $_.Action -eq 'Block' } | Disable-NetFirewallRule -ErrorAction SilentlyContinue" 2>nul
+echo       [OK] Aturan blokir Outbound Private / port 445-21 sudah dibuka.
+
+:STEP4_TEST_TARGET
+echo.
+echo [4/4] Uji langsung koneksi ke IP PC Server (untuk beda lokal vs router)...
+set "TEST_IP="
+set /p "TEST_IP=Masukkan IP Server untuk dites [Enter = lewati]: "
+if "%TEST_IP%"=="" goto END_WSAEACCES
+
+echo.
+echo --- Menguji Ping ^& Port 445 (SMB) / 21 (FTP) ke %TEST_IP% ---
+ping -n 2 %TEST_IP%
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ip = $env:TEST_IP; $smb = Test-NetConnection -ComputerName $ip -Port 445 -WarningAction SilentlyContinue; $ftp = Test-NetConnection -ComputerName $ip -Port 21 -WarningAction SilentlyContinue; Write-Output ('      SMB (445) -> Ping: ' + $smb.PingSucceeded + ' | TcpTestSucceeded: ' + $smb.TcpTestSucceeded); Write-Output ('      FTP (21)  -> Ping: ' + $ftp.PingSucceeded + ' | TcpTestSucceeded: ' + $ftp.TcpTestSucceeded)"
+
+echo.
+echo Panduan membaca hasil:
+echo  - TcpTestSucceeded=True  : Koneksi ke %TEST_IP% TERBUKA (bisa langsung Opsi [2]).
+echo  - TcpTestSucceeded=False : Jika lokal sudah bersih, artinya diblokir oleh
+echo                             Router/VLAN/AP Isolation Wi-Fi atau PC Server.
+
+:END_WSAEACCES
+echo.
 pause
 goto MENU
 
