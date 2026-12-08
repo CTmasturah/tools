@@ -19,6 +19,8 @@ if %errorlevel% NEQ 0 (
     exit /b 1
 )
 
+set "DETECTED_IP="
+
 :MENU
 cls
 echo ========================================================================
@@ -30,8 +32,10 @@ echo       - Ubah profil Wi-Fi/LAN ke Private
 echo       - Aktifkan Network Discovery ^& File Sharing di Firewall (Aman)
 echo       - Aktifkan service pencarian jaringan (fdPHost, FDResPub)
 echo       - Buka blokir Guest Logon ^& SMB Signing (khusus Win 11 24H2)
+echo       - Deteksi otomatis IP, Nama PC, ^& folder sharing server di jaringan lokal
 echo.
 echo   [2] Sambungkan Folder Sharing Permanen ke This PC (Drive Z:)
+echo       - Pakai IP terdeteksi otomatis atau scan ulang jika belum tahu IP
 echo       - Tes ping, bersihkan kredensial lama, simpan login, ^& Map Drive
 echo.
 echo   [3] Pengaturan di PC Server (Anti Auto-Disconnect ^& Cek Sesi)
@@ -58,7 +62,7 @@ timeout /t 2 >nul
 goto MENU
 
 :: ============================================================================
-:: [1] PERBAIKAN LENGKAP WINDOWS 11 CLIENT
+:: [1] PERBAIKAN LENGKAP WINDOWS 11 CLIENT + DETEKSI SERVER OTOMATIS
 :: ============================================================================
 :FIX_WIN11_CLIENT
 cls
@@ -67,33 +71,39 @@ echo  [1] MENJALANKAN PERBAIKAN LENGKAP WINDOWS 11 FILE SHARING...
 echo ========================================================================
 echo.
 
-echo [1/5] Mengubah profil jaringan aktif (Wi-Fi/LAN) menjadi Private...
+echo [1/6] Mengubah profil jaringan aktif (Wi-Fi/LAN) menjadi Private...
 powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-NetConnectionProfile | Where-Object {$_.NetworkCategory -ne 'DomainAuthenticated'} | Set-NetConnectionProfile -NetworkCategory Private" 2>nul
 echo       Selesai.
 
-echo [2/5] Mengaktifkan service pencarian jaringan Windows 11...
+echo [2/6] Mengaktifkan service pencarian jaringan Windows 11...
 for %%S in (fdPHost FDResPub SSDPSRV upnphost LanmanWorkstation) do (
     sc config %%S start= auto >nul 2>&1
     net start %%S >nul 2>&1
 )
 echo       Selesai (fdPHost, FDResPub, SSDPSRV, upnphost, LanmanWorkstation).
 
-echo [3/5] Mengizinkan File ^& Printer Sharing + Network Discovery di Firewall (Private)...
+echo [3/6] Mengizinkan File ^& Printer Sharing + Network Discovery di Firewall (Private)...
 powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-NetFirewallRule -Group '@FirewallAPI.dll,-28502' | Where-Object {$_.Profile -match 'Private'} | Enable-NetFirewallRule; Get-NetFirewallRule -Group '@FirewallAPI.dll,-32752' | Where-Object {$_.Profile -match 'Private'} | Enable-NetFirewallRule" 2>nul
 echo       Selesai (Firewall ^& Antivirus tetap aktif melindungi PC).
 
-echo [4/5] Membuka blokir bawaan Windows 11 24H2 (Insecure Guest ^& SMB Signing)...
+echo [4/6] Membuka blokir bawaan Windows 11 24H2 (Insecure Guest ^& SMB Signing)...
 powershell -NoProfile -ExecutionPolicy Bypass -Command "Set-SmbClientConfiguration -EnableInsecureGuestLogons $true -Force; Set-SmbClientConfiguration -RequireSecuritySignature $false -Force" 2>nul
 reg add "HKLM\SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters" /v AllowInsecureGuestAuth /t REG_DWORD /d 1 /f >nul 2>&1
 echo       Selesai (SMB Client ^& Registry AllowInsecureGuestAuth = 1).
 
-echo [5/5] Membersihkan cache DNS ^& sesi sharing lama yang macet...
+echo [5/6] Membersihkan cache DNS ^& sesi sharing lama yang macet...
 ipconfig /flushdns >nul 2>&1
 echo       Selesai.
+
+echo [6/6] Mendeteksi otomatis IP PC Server file sharing di jaringan lokal...
+call :SCAN_SMB_SERVERS
 
 echo.
 echo ========================================================================
 echo  [OK] KONFIGURASI WINDOWS 11 SELESAI!
+if not "%DETECTED_IP%"=="" (
+    echo  Server terdeteksi otomatis: %DETECTED_IP%
+)
 echo  Catatan: Disarankan RESTART PC 1x agar aturan Windows 11 24H2 aktif
 echo  penuh jika sebelumnya muncul error "block unauthenticated guest access".
 echo ========================================================================
@@ -103,6 +113,28 @@ set /p "LANJUT_MAP=Mau langsung sambungkan folder sharing sekarang? (Y/N): "
 if /i "%LANJUT_MAP%"=="Y" goto MAP_DRIVE
 pause
 goto MENU
+
+:: ============================================================================
+:: SUBROUTINE: DETEKSI OTOMATIS SERVER FILE SHARING (SMB PORT 445)
+:: ============================================================================
+:SCAN_SMB_SERVERS
+set "DETECTED_IP="
+set "SCAN_OUT=%TEMP%\last_detected_smb_ip.txt"
+del /q "%SCAN_OUT%" >nul 2>&1
+
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$out = $env:SCAN_OUT; $rt = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric, InterfaceMetric | Select-Object -First 1; $localIp = $null; if ($rt) { $localIp = (Get-NetIPAddress -InterfaceIndex $rt.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -notlike '169.254.*' } | Select-Object -First 1).IPAddress }; if (-not $localIp) { $localIp = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -ne '127.0.0.1' -and $_.IPAddress -notlike '169.254.*' } | Select-Object -First 1).IPAddress }; if (-not $localIp) { Write-Output '      [!] IP lokal tidak ditemukan. Pastikan Wi-Fi / kabel LAN tersambung.'; exit 0 }; $ownIps = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | ForEach-Object { $_.IPAddress }); $parts = $localIp.Split('.'); $prefix = $parts[0] + '.' + $parts[1] + '.' + $parts[2]; Write-Output ('      Memindai jaringan ' + $prefix + '.1 s/d .254 (port 445)...'); $tasks = foreach ($n in 1..254) { $ip = $prefix + '.' + $n; if ($ownIps -contains $ip) { continue }; $c = New-Object System.Net.Sockets.TcpClient; $ar = $c.BeginConnect($ip, 445, $null, $null); [PSCustomObject]@{ IP = $ip; Client = $c; Ar = $ar } }; Start-Sleep -Milliseconds 500; $found = @(); foreach ($t in $tasks) { try { if ($t.Ar.IsCompleted -and $t.Client.Connected) { $t.Client.EndConnect($t.Ar); $found += $t.IP } } catch {} finally { $t.Client.Close() } }; if ($found.Count -eq 0) { Write-Output '      [!] Belum ada server sharing (port 445) terdeteksi di subnet ini.'; Write-Output '          Cek apakah server menyala atau Wi-Fi berada di Guest/VLAN terpisah.' } else { $found[0] | Set-Content -Path $out -Encoding Ascii; $idx = 1; foreach ($f in $found) { $hostName = $f; try { $hostName = ([System.Net.Dns]::GetHostEntry($f).HostName).Split('.')[0] } catch {}; $shares = @(); try { $nv = & net view ('\\' + $f) 2>$null; foreach ($line in $nv) { if ($line -match '^(.+?)\s{2,}Disk\b') { $shares += $Matches[1].Trim() } } } catch {}; $shareTxt = if ($shares.Count -gt 0) { $shares -join ', ' } else { '(butuh login untuk lihat folder)' }; Write-Output ('      [' + $idx + '] ' + $f + ' | Nama PC: ' + $hostName + ' | Folder: ' + $shareTxt); $idx++ } }"
+
+if exist "%SCAN_OUT%" (
+    set /p DETECTED_IP=<"%SCAN_OUT%"
+    del /q "%SCAN_OUT%" >nul 2>&1
+)
+if not "%DETECTED_IP%"=="" exit /b 0
+net view 2>nul | findstr /b "\\" >nul 2>&1
+if %errorlevel% EQU 0 (
+    echo       Daftar NetBIOS terlihat ^(net view^):
+    net view 2>nul | findstr /b "\\"
+)
+exit /b 0
 
 :: ============================================================================
 :: [2] SAMBUNGKAN & SIMPAN PERMANEN FOLDER SHARING (MAP DRIVE)
@@ -117,18 +149,40 @@ echo  Contoh Nama Folder : DataKantor
 echo  Contoh Huruf Drive : Z:
 echo.
 
+:ASK_SERVER_IP
 set "SERVER_IP="
+if not "%DETECTED_IP%"=="" goto ASK_WITH_DETECTED
+set /p "SERVER_IP=IP / Nama PC Server [Enter = Deteksi Otomatis] : "
+if not "%SERVER_IP%"=="" goto HAVE_SERVER_IP
+echo.
+call :SCAN_SMB_SERVERS
+echo.
+if "%DETECTED_IP%"=="" goto NO_SERVER_IP
+
+:ASK_WITH_DETECTED
+echo [Info] IP Server terdeteksi otomatis: %DETECTED_IP%
+set "SERVER_IP="
+set /p "SERVER_IP=IP / Nama PC Server [Enter = %DETECTED_IP%, ketik S = Scan Ulang] : "
+if /i "%SERVER_IP%"=="S" (
+    echo.
+    call :SCAN_SMB_SERVERS
+    echo.
+    goto ASK_SERVER_IP
+)
+if "%SERVER_IP%"=="" set "SERVER_IP=%DETECTED_IP%"
+goto HAVE_SERVER_IP
+
+:NO_SERVER_IP
+echo [!] IP / Nama PC Server belum diisi dan tidak ada server terdeteksi.
+pause
+goto MENU
+
+:HAVE_SERVER_IP
+
 set "SHARE_NAME="
 set "DRIVE_LETTER=Z:"
 set "CRED_USER="
 set "CRED_PASS="
-
-set /p "SERVER_IP=Masukkan IP / Nama PC Server : "
-if "%SERVER_IP%"=="" (
-    echo [!] IP / Nama PC Server wajib diisi.
-    pause
-    goto MENU
-)
 
 set /p "SHARE_NAME=Masukkan Nama Folder Sharing : "
 if "%SHARE_NAME%"=="" (
